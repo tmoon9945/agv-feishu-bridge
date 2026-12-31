@@ -21,6 +21,8 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
+from plugins import PluginRegistry, build_action_button
+
 if os.name == "nt":
     import ctypes
     import winreg
@@ -53,8 +55,12 @@ class TntGuard:
         self._send_card_to_chat = send_card_to_chat
         self._get_alert_chat_id = get_alert_chat_id
         self._watch_interval = max(30, int(os.getenv("TNT_WATCH_INTERVAL", "180").strip() or "180"))
+        self._probe_interval = max(20, int(os.getenv("TNT_PROBE_INTERVAL", "60").strip() or "60"))
         self._alert_cooldown = max(60, int(os.getenv("TNT_ALERT_COOLDOWN", "1800").strip() or "1800"))
         self._last_sent: dict[str, float] = {}
+        self._probe_fail_count = 0
+        self._probe_down_alerted = False
+        self._last_peer_check = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -71,6 +77,49 @@ class TntGuard:
 
     def stop_watch(self) -> None:
         self._stop_event.set()
+
+    def register(self, registry: PluginRegistry) -> None:
+        registry.register_command(
+            "/tnt",
+            lambda _chat_id, msg_id, arg: self.handle_command(msg_id, arg),
+            help_text="- `/tnt [on|off|status|watch]`：直接检查/开启/关闭 TNTCloud 与查看外联巡检（不经过大模型）",
+            lock_free=True,
+        )
+        registry.register_card_action("tnt:off", self._on_card_action_off)
+        registry.register_card_action("tnt:on", self._on_card_action_on)
+        registry.register_card_action("tnt:status", self._on_card_action_status)
+        registry.register_lifecycle(on_start=self.start_watch, on_stop=self.stop_watch)
+
+    @staticmethod
+    def _alert_actions() -> list[dict[str, Any]]:
+        return [
+            build_action_button("关闭 TNT", "tnt:off", button_type="danger"),
+            build_action_button("立即复查", "tnt:status", button_type="primary"),
+        ]
+
+    @staticmethod
+    def _status_actions(connected: bool) -> list[dict[str, Any]]:
+        if connected:
+            return [
+                build_action_button("关闭 TNT", "tnt:off", button_type="danger"),
+                build_action_button("刷新状态", "tnt:status", button_type="default"),
+            ]
+        return [
+            build_action_button("开启并连接", "tnt:on", button_type="primary"),
+            build_action_button("刷新状态", "tnt:status", button_type="default"),
+        ]
+
+    def _on_card_action_off(self, chat_id: str, message_id: str, value: dict[str, Any]) -> str:
+        self.handle_command(message_id, "off")
+        return "已执行关闭 TNT"
+
+    def _on_card_action_on(self, chat_id: str, message_id: str, value: dict[str, Any]) -> str:
+        self.handle_command(message_id, "on")
+        return "已触发启动 TNT"
+
+    def _on_card_action_status(self, chat_id: str, message_id: str, value: dict[str, Any]) -> str:
+        self.handle_command(message_id, "status")
+        return "已复查 TNT 状态"
 
     def _get_exe_path(self) -> Path:
         return Path(os.getenv("TNT_EXE_PATH", DEFAULT_TNT_EXE).strip() or DEFAULT_TNT_EXE)
@@ -248,14 +297,20 @@ class TntGuard:
             logger.debug("巡检 ApexCore 外联失败: %s", exc)
         return []
 
+    def _is_expected_port(self, port: int, expected_ports: set[int]) -> bool:
+        return port in expected_ports or (11100 <= port <= 11199)
+
     def analyze_peers(self, peers: list[dict[str, Any]]) -> list[tuple[str, str]]:
         """返回异常列表：[(alert_key, 中文描述), ...]。"""
         blocked_ips = self._get_blocked_ips()
         expected_ports = self._get_expected_ports()
-        abnormal_states = {"SynSent", "CloseWait", "Closing", "LastAck"}
+        closing_states = {"CloseWait", "Closing", "LastAck"}
+        is_speedtest_burst = len(peers) > 80
 
         findings: list[tuple[str, str]] = []
-        state_counts: dict[str, int] = {}
+        synsent_counts: dict[str, int] = {}
+        closing_counts: dict[str, int] = {}
+        established_counts: dict[str, int] = {}
         unusual_ports: set[tuple[str, int]] = set()
         hit_blocked: set[tuple[str, int]] = set()
 
@@ -267,17 +322,27 @@ class TntGuard:
                 continue
             if ip in blocked_ips:
                 hit_blocked.add((ip, port))
-            if state in abnormal_states:
-                state_counts[ip] = state_counts.get(ip, 0) + 1
-            if port and port not in expected_ports:
+            if state == "SynSent":
+                synsent_counts[ip] = synsent_counts.get(ip, 0) + 1
+            elif state in closing_states:
+                closing_counts[ip] = closing_counts.get(ip, 0) + 1
+            elif state == "Established":
+                established_counts[ip] = established_counts.get(ip, 0) + 1
+            if port and not self._is_expected_port(port, expected_ports):
                 unusual_ports.add((ip, port))
 
         for ip, port in sorted(hit_blocked):
             findings.append((f"blocked:{ip}:{port}", f"🚨 命中黑名单目标：`{ip}:{port}`"))
-        for ip, cnt in sorted(state_counts.items()):
-            if cnt >= 2:
+        if not is_speedtest_burst:
+            for ip, cnt in sorted(synsent_counts.items()):
+                if cnt >= 2:
+                    findings.append(
+                        (f"synsent:{ip}", f"⚠️ 疑似连接失败/被拦截重试：`{ip}`（{cnt} 条 `SynSent`）")
+                    )
+        for ip, cnt in sorted(closing_counts.items()):
+            if cnt >= 6 and established_counts.get(ip, 0) == 0:
                 findings.append(
-                    (f"stuck:{ip}", f"⚠️ 疑似断连重试/异常连接堆积：`{ip}`（{cnt} 条 `SynSent/CloseWait`）")
+                    (f"stuck:{ip}", f"⚠️ 疑似节点断开/异常连接堆积：`{ip}`（{cnt} 条 `CloseWait`，无正常长连接）")
                 )
         for ip, port in sorted(unusual_ports):
             findings.append((f"port:{ip}:{port}", f"🔎 出现非预期高位/陌生端口：`{ip}:{port}`"))
@@ -285,7 +350,8 @@ class TntGuard:
 
     def _watch_loop(self) -> None:
         logger.info(
-            "TNTCloud 外联巡检线程已启动 | 间隔=%ss | 冷却=%ss | 黑名单=%s | 正常端口=%s",
+            "TNTCloud 巡检线程已启动 | 连通探测=%ss | 外联巡检=%ss | 冷却=%ss | 黑名单=%s | 正常端口=%s",
+            self._probe_interval,
             self._watch_interval,
             self._alert_cooldown,
             sorted(self._get_blocked_ips()),
@@ -295,36 +361,85 @@ class TntGuard:
             return
         while not self._stop_event.is_set():
             try:
-                peers = self.inspect_peers()
-                if peers:
-                    findings = self.analyze_peers(peers)
-                    now = time.monotonic()
-                    to_alert: list[str] = []
-                    for key, desc in findings:
-                        last = self._last_sent.get(key, 0.0)
-                        if last == 0.0 or (now - last) >= self._alert_cooldown:
-                            self._last_sent[key] = now
-                            to_alert.append(desc)
-                    if to_alert:
-                        chat_id = self._get_alert_chat_id()
-                        if chat_id:
-                            lines = "\n".join(f"- {item}" for item in to_alert)
-                            body = (
-                                f"检测到 **ApexCore.exe** 存在以下需关注外联（当前活跃连接 `{len(peers)}` 条）：\n\n"
-                                f"{lines}\n\n"
-                                "> 建议：若该 IP/端口异常，请及时切换节点或发送 `/tnt off` 关闭，避免触发公司防火墙告警。"
+                now = time.monotonic()
+                core_running = self._is_process_running("ApexCore.exe")
+                if not core_running:
+                    self._probe_fail_count = 0
+                    self._probe_down_alerted = False
+                else:
+                    # 1) 轻量外网连通性探测（默认每 60s，纯 Python 无子进程）
+                    if self._is_tcp_port_open(TNT_PROXY_HOST, TNT_PROXY_PORT):
+                        ok, detail = self._probe_connectivity(timeout=3.0)
+                        if ok:
+                            if self._probe_down_alerted:
+                                chat_id = self._get_alert_chat_id()
+                                if chat_id:
+                                    self._send_card_to_chat(
+                                        chat_id,
+                                        "✅ TNTCloud 外网已恢复",
+                                        f"通过本地代理 `{TNT_PROXY_HOST}:{TNT_PROXY_PORT}` 探测恢复正常：`{detail}`",
+                                        template="green",
+                                        footer=f"探测间隔 {self._probe_interval}s",
+                                    )
+                                logger.info("TNTCloud 外网连通性已恢复: %s", detail)
+                            self._probe_fail_count = 0
+                            self._probe_down_alerted = False
+                        else:
+                            self._probe_fail_count += 1
+                            last_down = self._last_sent.get("net:down", 0.0)
+                            should_alert = self._probe_fail_count >= 2 and (
+                                not self._probe_down_alerted or (now - last_down) >= self._alert_cooldown
                             )
-                            self._send_card_to_chat(
-                                chat_id,
-                                "⚠️ TNTCloud 外联异常预警",
-                                body,
-                                template="orange",
-                                footer=f"巡检间隔 {self._watch_interval}s | 同类告警冷却 {self._alert_cooldown // 60} 分钟",
-                            )
-                            logger.warning("已推送 TNTCloud 外联预警: %s", to_alert)
+                            if should_alert:
+                                self._last_sent["net:down"] = now
+                                self._probe_down_alerted = True
+                                chat_id = self._get_alert_chat_id()
+                                if chat_id:
+                                    self._send_card_to_chat(
+                                        chat_id,
+                                        "⚠️ TNTCloud 节点断网/不可用",
+                                        f"连续 `{self._probe_fail_count}` 次通过 `{TNT_PROXY_HOST}:{TNT_PROXY_PORT}` 探测外网失败：\n\n"
+                                        f"- **详情**：`{detail}`\n\n"
+                                        "> 建议：请切换节点，或发送 `/tnt status` 复查 / `/tnt off` 关闭。",
+                                        template="orange",
+                                        footer=f"探测间隔 {self._probe_interval}s | 同类告警冷却 {self._alert_cooldown // 60} 分钟",
+                                        actions=self._alert_actions(),
+                                    )
+                                logger.warning("已推送 TNTCloud 断网预警 (连续失败=%d): %s", self._probe_fail_count, detail)
+
+                    # 2) TCP 外联安全巡检（默认每 180s，按需调用 PowerShell）
+                    if self._last_peer_check == 0.0 or (now - self._last_peer_check) >= self._watch_interval:
+                        self._last_peer_check = now
+                        peers = self.inspect_peers()
+                        if peers:
+                            findings = self.analyze_peers(peers)
+                            to_alert: list[str] = []
+                            for key, desc in findings:
+                                last = self._last_sent.get(key, 0.0)
+                                if last == 0.0 or (now - last) >= self._alert_cooldown:
+                                    self._last_sent[key] = now
+                                    to_alert.append(desc)
+                            if to_alert:
+                                chat_id = self._get_alert_chat_id()
+                                if chat_id:
+                                    lines = "\n".join(f"- {item}" for item in to_alert)
+                                    body = (
+                                        f"检测到 **ApexCore.exe** 存在以下需关注外联（当前活跃连接 `{len(peers)}` 条）：\n\n"
+                                        f"{lines}\n\n"
+                                        "> 建议：若该 IP/端口异常，请及时切换节点或发送 `/tnt off` 关闭，避免触发公司防火墙告警。"
+                                    )
+                                    self._send_card_to_chat(
+                                        chat_id,
+                                        "⚠️ TNTCloud 外联异常预警",
+                                        body,
+                                        template="orange",
+                                        footer=f"巡检间隔 {self._watch_interval}s | 同类告警冷却 {self._alert_cooldown // 60} 分钟",
+                                        actions=self._alert_actions(),
+                                    )
+                                    logger.warning("已推送 TNTCloud 外联预警: %s", to_alert)
             except Exception:
-                logger.exception("TNTCloud 外联巡检周期发生异常")
-            if self._stop_event.wait(self._watch_interval):
+                logger.exception("TNTCloud 巡检周期发生异常")
+            if self._stop_event.wait(self._probe_interval):
                 break
 
     def handle_command(self, message_id: str, action: str) -> None:
@@ -373,6 +488,7 @@ class TntGuard:
                 self.format_status(st)
                 + "\n\n可用：`/tnt on` 开启并连接 | `/tnt off` 关闭并清理系统代理 | `/tnt watch` 查看当前外联端点",
                 template=template,
+                actions=self._status_actions(st["connected"]),
             )
             return
 

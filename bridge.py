@@ -10,6 +10,7 @@ import argparse
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -24,9 +25,17 @@ import time
 from typing import Any, Callable
 
 from dotenv import load_dotenv
+from media_handler import MediaHandler
+from plugins import BridgeContext, PluginRegistry
+from session_browser import SessionBrowser
+from sys_guard import SysGuard
 from tnt_guard import TntGuard
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
+    CreateFileRequest,
+    CreateFileRequestBody,
+    CreateImageRequest,
+    CreateImageRequestBody,
     CreateMessageRequest,
     CreateMessageRequestBody,
     P2ImMessageReceiveV1,
@@ -34,6 +43,11 @@ from lark_oapi.api.im.v1 import (
     PatchMessageRequestBody,
     ReplyMessageRequest,
     ReplyMessageRequestBody,
+)
+from lark_oapi.event.callback.model.p2_card_action_trigger import (
+    CallBackToast,
+    P2CardActionTrigger,
+    P2CardActionTriggerResponse,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -333,14 +347,36 @@ def extract_feishu_text(message_type: str, raw_content: str) -> str:
     return text.strip()
 
 
-def build_card_json(title: str, markdown_body: str, template: str = "blue", footer: str = "") -> str:
-    """构造飞书 Schema 2.0 交互卡片 JSON。"""
+def build_card_json(
+    title: str,
+    markdown_body: str,
+    template: str = "blue",
+    footer: str = "",
+    actions: list[dict[str, Any]] | None = None,
+) -> str:
+    """构造飞书 Schema 2.0 交互卡片 JSON（可选回调按钮行）。"""
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "content": markdown_body or "（空回复）",
         }
     ]
+    if actions:
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "horizontal_spacing": "small",
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "auto",
+                        "elements": [btn],
+                    }
+                    for btn in actions
+                ],
+            }
+        )
     if footer:
         elements.append(
             {
@@ -385,12 +421,31 @@ class AgyFeishuBridge:
         self._active_procs_guard = threading.Lock()
         self._active_procs: dict[str, tuple[subprocess.Popen[str], threading.Event]] = {}
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="agy-worker")
+        self.media = MediaHandler(self.client)
+        self.plugins = PluginRegistry()
+        ctx = BridgeContext(
+            base_dir=BASE_DIR,
+            reply_card=self._reply_card,
+            patch_card=self._patch_card,
+            send_card_to_chat=self._send_card_to_chat,
+            send_file_to_chat=self._send_file_to_chat,
+            send_image_to_chat=self._send_image_to_chat,
+            run_prompt_and_reply=self._run_prompt_and_reply,
+            get_session=self.sessions.get,
+            update_session=self.sessions.update,
+            get_alert_chat_id=self._resolve_alert_chat_id,
+        )
         self.tnt_guard = TntGuard(
             reply_card=self._reply_card,
             patch_card=self._patch_card,
             send_card_to_chat=self._send_card_to_chat,
             get_alert_chat_id=self._resolve_alert_chat_id,
         )
+        self.session_browser = SessionBrowser(ctx)
+        self.sys_guard = SysGuard(ctx)
+        self.tnt_guard.register(self.plugins)
+        self.session_browser.register(self.plugins)
+        self.sys_guard.register(self.plugins)
 
     def _resolve_alert_chat_id(self) -> str:
         explicit = os.getenv("TNT_ALERT_CHAT_ID", "").strip()
@@ -428,6 +483,7 @@ class AgyFeishuBridge:
         body: str,
         template: str = "blue",
         footer: str = "",
+        actions: list[dict[str, Any]] | None = None,
     ) -> str | None:
         req = (
             ReplyMessageRequest.builder()
@@ -435,7 +491,7 @@ class AgyFeishuBridge:
             .request_body(
                 ReplyMessageRequestBody.builder()
                 .msg_type("interactive")
-                .content(build_card_json(title, body, template=template, footer=footer))
+                .content(build_card_json(title, body, template=template, footer=footer, actions=actions))
                 .build()
             )
             .build()
@@ -453,13 +509,14 @@ class AgyFeishuBridge:
         body: str,
         template: str = "blue",
         footer: str = "",
+        actions: list[dict[str, Any]] | None = None,
     ) -> bool:
         req = (
             PatchMessageRequest.builder()
             .message_id(message_id)
             .request_body(
                 PatchMessageRequestBody.builder()
-                .content(build_card_json(title, body, template=template, footer=footer))
+                .content(build_card_json(title, body, template=template, footer=footer, actions=actions))
                 .build()
             )
             .build()
@@ -477,6 +534,7 @@ class AgyFeishuBridge:
         body: str,
         template: str = "blue",
         footer: str = "",
+        actions: list[dict[str, Any]] | None = None,
     ) -> bool:
         req = (
             CreateMessageRequest.builder()
@@ -485,7 +543,7 @@ class AgyFeishuBridge:
                 CreateMessageRequestBody.builder()
                 .receive_id(chat_id)
                 .msg_type("interactive")
-                .content(build_card_json(title, body, template=template, footer=footer))
+                .content(build_card_json(title, body, template=template, footer=footer, actions=actions))
                 .build()
             )
             .build()
@@ -495,6 +553,88 @@ class AgyFeishuBridge:
             logger.error("发送飞书卡片失败: code=%s msg=%s", resp.code, resp.msg)
             return False
         return True
+
+    def _send_file_to_chat(self, chat_id: str, file_path: Path, file_name: str = "") -> bool:
+        if not file_path.is_file():
+            return False
+        display_name = file_name or file_path.name
+        try:
+            with file_path.open("rb") as f:
+                up_req = (
+                    CreateFileRequest.builder()
+                    .request_body(
+                        CreateFileRequestBody.builder()
+                        .file_type("stream")
+                        .file_name(display_name)
+                        .file(f)
+                        .build()
+                    )
+                    .build()
+                )
+                up_resp = self.client.im.v1.file.create(up_req)
+            if not up_resp.success() or not up_resp.data or not up_resp.data.file_key:
+                logger.error("上传飞书文件失败: code=%s msg=%s", up_resp.code, up_resp.msg)
+                return False
+            send_req = (
+                CreateMessageRequest.builder()
+                .receive_id_type("chat_id")
+                .request_body(
+                    CreateMessageRequestBody.builder()
+                    .receive_id(chat_id)
+                    .msg_type("file")
+                    .content(json.dumps({"file_key": up_resp.data.file_key}))
+                    .build()
+                )
+                .build()
+            )
+            send_resp = self.client.im.v1.message.create(send_req)
+            if not send_resp.success():
+                logger.error("发送飞书文件消息失败: code=%s msg=%s", send_resp.code, send_resp.msg)
+                return False
+            return True
+        except Exception:
+            logger.exception("上传并发送飞书文件异常")
+            return False
+
+    def _send_image_to_chat(self, chat_id: str, image_path: Path) -> bool:
+        if not image_path.is_file():
+            return False
+        try:
+            with image_path.open("rb") as f:
+                up_req = (
+                    CreateImageRequest.builder()
+                    .request_body(
+                        CreateImageRequestBody.builder()
+                        .image_type("message")
+                        .image(f)
+                        .build()
+                    )
+                    .build()
+                )
+                up_resp = self.client.im.v1.image.create(up_req)
+            if not up_resp.success() or not up_resp.data or not up_resp.data.image_key:
+                logger.error("上传飞书图片失败: code=%s msg=%s", up_resp.code, up_resp.msg)
+                return False
+            send_req = (
+                CreateMessageRequest.builder()
+                .receive_id_type("chat_id")
+                .request_body(
+                    CreateMessageRequestBody.builder()
+                    .receive_id(chat_id)
+                    .msg_type("image")
+                    .content(json.dumps({"image_key": up_resp.data.image_key}))
+                    .build()
+                )
+                .build()
+            )
+            send_resp = self.client.im.v1.message.create(send_req)
+            if not send_resp.success():
+                logger.error("发送飞书图片消息失败: code=%s msg=%s", send_resp.code, send_resp.msg)
+                return False
+            return True
+        except Exception:
+            logger.exception("上传并发送飞书图片异常")
+            return False
 
     def _check_agy_auth(self) -> tuple[bool, str]:
         try:
@@ -841,6 +981,8 @@ class AgyFeishuBridge:
                 f"  - `{k}` → `{v}`" for k, v in self.config.model_aliases.items()
             )
             model_section = f"\n**已配置模型别名**\n{model_lines}\n" if model_lines else ""
+            plugin_help = "\n".join(self.plugins.help_lines())
+            plugin_section = f"\n**扩展插件命令**\n{plugin_help}\n" if plugin_help else ""
             body = (
                 "**可用内置命令（免 GEMINI_API_KEY，直接走本地 `agy` 登录态）**\n\n"
                 "- `/new`：清空当前飞书会话的 Antigravity 上下文，开启新对话\n"
@@ -848,11 +990,10 @@ class AgyFeishuBridge:
                 "- `/pwd`：查看当前工作目录、会话 ID 与模型\n"
                 "- `/cd <别名或路径>`：切换工作目录并开启新对话（直接输入 `/cd` 查看别名列表）\n"
                 "- `/model [别名或模型名]`：查看或切换模型（`/model default` 恢复默认）\n"
-                "- `/tnt [on|off|status|watch]`：直接检查/开启/关闭 TNTCloud 与查看外联巡检（不经过大模型）\n"
                 "- `/status`：查看 `agy` 登录状态与桥接配置\n"
                 "- `/help`：显示本帮助\n"
-                f"{alias_section}{model_section}\n"
-                "其他任意消息都会直接发送给本地 Antigravity CLI 执行并回传结果。"
+                f"{plugin_section}{alias_section}{model_section}\n"
+                "支持直接发送文本、图片截图或文件附件；其他任意消息会发送给本地 Antigravity CLI 执行并回传结果。"
             )
             self._reply_card(message_id, "Antigravity 飞书桥接帮助", body, template="indigo")
             return True
@@ -994,73 +1135,156 @@ class AgyFeishuBridge:
             )
             return True
 
+        spec = self.plugins.get_command(cmd)
+        if spec is not None and not spec.lock_free:
+            spec.handler(chat_id, message_id, arg)
+            return True
+
         return False
+
+    def _run_prompt_and_reply(
+        self,
+        chat_id: str,
+        message_id: str,
+        prompt: str,
+        *,
+        placeholder_title: str = "Antigravity 正在处理...",
+        placeholder_body: str = "已收到消息，正在调用本地 Antigravity CLI 思考与执行，请稍候。",
+        reply_title_ok: str = "Antigravity 回复",
+    ) -> None:
+        """复用占位卡片、流式进度刷新、_run_agy 执行与超长分段回复逻辑。"""
+        placeholder_id = self._reply_card(
+            message_id,
+            placeholder_title,
+            placeholder_body,
+            template="wathet",
+        )
+
+        def _on_progress(progress_body: str, progress_footer: str) -> None:
+            if placeholder_id:
+                self._patch_card(
+                    placeholder_id,
+                    "Antigravity 正在分析...",
+                    progress_body,
+                    template="wathet",
+                    footer=progress_footer,
+                )
+
+        ok, reply_text, footer = self._run_agy(
+            chat_id,
+            prompt,
+            progress_cb=_on_progress if placeholder_id else None,
+        )
+        title = reply_title_ok if ok else "Antigravity 执行异常"
+        template = "blue" if ok else "red"
+
+        # 超长回复自动分段发送
+        chunks = [
+            reply_text[i : i + MAX_CARD_CHARS]
+            for i in range(0, len(reply_text), MAX_CARD_CHARS)
+        ] or ["（空回复）"]
+
+        first_chunk = chunks[0]
+        first_footer = footer if len(chunks) == 1 else f"第 1/{len(chunks)} 段 | {footer}"
+        patched = False
+        if placeholder_id:
+            patched = self._patch_card(
+                placeholder_id,
+                title,
+                first_chunk,
+                template=template,
+                footer=first_footer,
+            )
+        if not patched:
+            self._reply_card(
+                message_id,
+                title,
+                first_chunk,
+                template=template,
+                footer=first_footer,
+            )
+
+        for idx, chunk in enumerate(chunks[1:], start=2):
+            self._send_card_to_chat(
+                chat_id,
+                f"{title}（续 {idx}/{len(chunks)}）",
+                chunk,
+                template=template,
+                footer=footer if idx == len(chunks) else f"第 {idx}/{len(chunks)} 段",
+            )
 
     def _process_message(self, chat_id: str, message_id: str, text: str) -> None:
         lock = self._get_chat_lock(chat_id)
+        if lock.locked():
+            self._reply_card(
+                message_id,
+                "已加入排队",
+                "当前会话上一条任务仍在执行中，本条消息将在其完成后自动开始。\n\n> 可发送 `/stop` 立即中断当前任务。",
+                template="grey",
+            )
         with lock:
             if self._handle_command(chat_id, message_id, text):
                 return
+            self._run_prompt_and_reply(chat_id, message_id, text)
 
-            placeholder_id = self._reply_card(
+    def _process_media_message(
+        self, chat_id: str, message_id: str, msg_type: str, raw_content: str
+    ) -> None:
+        local_path, err = self.media.download_resource(message_id, msg_type, raw_content)
+        if err or local_path is None:
+            self._reply_card(
                 message_id,
-                "Antigravity 正在处理...",
-                "已收到消息，正在调用本地 Antigravity CLI 思考与执行，请稍候。",
-                template="wathet",
+                "附件接收失败",
+                err or "下载飞书附件失败。",
+                template="red",
             )
+            return
+        prompt = self.media.build_prompt(msg_type, local_path)
+        self._process_message(chat_id, message_id, prompt)
 
-            def _on_progress(progress_body: str, progress_footer: str) -> None:
-                if placeholder_id:
-                    self._patch_card(
-                        placeholder_id,
-                        "Antigravity 正在分析...",
-                        progress_body,
-                        template="wathet",
-                        footer=progress_footer,
-                    )
+    def on_card_action(self, data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
+        """飞书交互卡片按钮回调（支持一键关闭 TNT、刷新系统状态、远程截屏等）。"""
+        resp = P2CardActionTriggerResponse()
+        toast = CallBackToast()
+        try:
+            event = data.event
+            if not event or not event.action or not event.context:
+                return resp
+            open_id = event.operator.open_id if event.operator else ""
+            chat_id = event.context.open_chat_id or ""
+            message_id = event.context.open_message_id or ""
+            if self.config.allowed_chat_ids and chat_id not in self.config.allowed_chat_ids:
+                toast.type = "warning"
+                toast.content = "当前会话不在白名单"
+                resp.toast = toast
+                return resp
+            if self.config.allowed_open_ids and open_id not in self.config.allowed_open_ids:
+                toast.type = "warning"
+                toast.content = "无权限操作"
+                resp.toast = toast
+                return resp
 
-            ok, reply_text, footer = self._run_agy(
-                chat_id,
-                text,
-                progress_cb=_on_progress if placeholder_id else None,
-            )
-            title = "Antigravity 回复" if ok else "Antigravity 执行异常"
-            template = "blue" if ok else "red"
+            value = event.action.value if isinstance(event.action.value, dict) else {}
+            action_name = str(value.get("action") or "").strip()
+            handler = self.plugins.get_card_action(action_name)
+            if handler is None:
+                toast.type = "warning"
+                toast.content = f"未知按钮动作: {action_name}"
+                resp.toast = toast
+                return resp
 
-            # 超长回复自动分段发送
-            chunks = [
-                reply_text[i : i + MAX_CARD_CHARS]
-                for i in range(0, len(reply_text), MAX_CARD_CHARS)
-            ] or ["（空回复）"]
-
-            first_chunk = chunks[0]
-            first_footer = footer if len(chunks) == 1 else f"第 1/{len(chunks)} 段 | {footer}"
-            patched = False
-            if placeholder_id:
-                patched = self._patch_card(
-                    placeholder_id,
-                    title,
-                    first_chunk,
-                    template=template,
-                    footer=first_footer,
-                )
-            if not patched:
-                self._reply_card(
-                    message_id,
-                    title,
-                    first_chunk,
-                    template=template,
-                    footer=first_footer,
-                )
-
-            for idx, chunk in enumerate(chunks[1:], start=2):
-                self._send_card_to_chat(
-                    chat_id,
-                    f"{title}（续 {idx}/{len(chunks)}）",
-                    chunk,
-                    template=template,
-                    footer=footer if idx == len(chunks) else f"第 {idx}/{len(chunks)} 段",
-                )
+            logger.info("收到卡片按钮回调 | action=%s chat_id=%s operator=%s", action_name, chat_id, open_id)
+            self._executor.submit(handler, chat_id, message_id, value)
+            toast.type = "info"
+            toast.content = "已收到指令，正在处理..."
+            resp.toast = toast
+            return resp
+        except Exception:
+            logger.exception("处理飞书卡片按钮回调异常")
+            toast.type = "error"
+            toast.content = "处理按钮指令失败"
+            resp.toast = toast
+            return resp
 
     def on_message_receive(self, data: P2ImMessageReceiveV1) -> None:
         """飞书 im.message.receive_v1 事件回调（非阻塞，立即投递后台线程）。"""
@@ -1090,7 +1314,6 @@ class AgyFeishuBridge:
 
             if (
                 self.config.allowed_open_ids
-                and sender_open_id
                 and sender_open_id not in self.config.allowed_open_ids
             ):
                 logger.info("忽略非白名单发送者: open_id=%s", sender_open_id)
@@ -1102,12 +1325,25 @@ class AgyFeishuBridge:
                     logger.debug("群聊未 @机器人，已忽略: chat_id=%s", chat_id)
                     return
 
+            if msg_type in ("image", "file"):
+                logger.info(
+                    "收到飞书附件 | chat_id=%s type=%s msg_type=%s sender=%s",
+                    chat_id,
+                    chat_type,
+                    msg_type,
+                    sender_open_id,
+                )
+                self._executor.submit(
+                    self._process_media_message, chat_id, message_id, msg_type, msg.content or ""
+                )
+                return
+
             if msg_type not in ("text", "post"):
                 self._executor.submit(
                     self._reply_card,
                     message_id,
                     "暂不支持该消息类型",
-                    f"当前桥接暂仅支持文本/富文本消息（收到类型：`{msg_type}`）。",
+                    f"当前桥接支持文本、富文本、图片与文件消息（收到类型：`{msg_type}`）。",
                     "orange",
                     "",
                 )
@@ -1127,12 +1363,14 @@ class AgyFeishuBridge:
             if text.strip().lower() in ("/stop", "stop"):
                 self._executor.submit(self._stop_active_run, chat_id, message_id)
                 return
-            stripped_lower = text.strip().lower()
-            if stripped_lower == "/tnt" or stripped_lower.startswith("/tnt "):
-                parts = text.strip().split(maxsplit=1)
-                action = parts[1].strip() if len(parts) > 1 else "status"
-                self._executor.submit(self.tnt_guard.handle_command, message_id, action)
-                return
+            if text.strip().startswith("/"):
+                cmd_parts = text.strip().split(maxsplit=1)
+                cmd_name = cmd_parts[0].lower()
+                cmd_arg = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
+                spec = self.plugins.get_command(cmd_name)
+                if spec is not None and spec.lock_free:
+                    self._executor.submit(spec.handler, chat_id, message_id, cmd_arg)
+                    return
             self._executor.submit(self._process_message, chat_id, message_id, text)
         except Exception:
             logger.exception("处理飞书消息事件时发生未捕获异常")
@@ -1158,6 +1396,7 @@ class AgyFeishuBridge:
         event_handler = (
             lark.EventDispatcherHandler.builder("", "")
             .register_p2_im_message_receive_v1(self.on_message_receive)
+            .register_p2_card_action_trigger(self.on_card_action)
             .build()
         )
         ws_client = lark.ws.Client(
@@ -1166,11 +1405,11 @@ class AgyFeishuBridge:
             event_handler=event_handler,
             log_level=lark.LogLevel.INFO,
         )
-        self.tnt_guard.start_watch()
+        self.plugins.start_all()
         try:
             ws_client.start()
         finally:
-            self.tnt_guard.stop_watch()
+            self.plugins.stop_all()
             self._executor.shutdown(wait=False)
 
 
